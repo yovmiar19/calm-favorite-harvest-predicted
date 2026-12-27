@@ -27,23 +27,21 @@ Risk shape matters more than raw return at gamma=10, so:
 Prices come from Polymarket's public Gamma API (bestBid/bestAsk per
 market slug); predicted.gg itself serves no quotes. Orders are limit
 orders priced a hair through the touch, tagged mf1.<commit8>.<n>
-with a persisted, monotonically increasing counter. Standard library
+with a persisted, monotonically increasing counter. Python standard library plus the system curl
 only. Secrets come from the environment and are never logged.
 """
 
 from __future__ import annotations
 
 import hashlib
-import http.client
 import json
 import math
 import os
 import re
+import subprocess
 import sys
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -96,29 +94,35 @@ def log(msg: str) -> None:
 
 def http_json(url: str, api_key: str | None = None, payload: dict | None = None,
               method: str | None = None, timeout: int = 30) -> dict | list:
-    data = json.dumps(payload).encode() if payload is not None else None
-    headers = {"Accept": "application/json", "User-Agent": USER_AGENT}
-    if data is not None:
-        headers["Content-Type"] = "application/json"
+    """JSON over curl: urllib repeatedly received truncated chunked
+    bodies from both APIs in this environment; curl does not. The API
+    key travels in a header argument, never in the URL or the log.
+    POSTs are idempotent by client_order_id, so retries are safe."""
+    args = ["curl", "-sS", "--max-time", str(timeout), "-A", USER_AGENT,
+            "-H", "Accept: application/json",
+            "-w", "\n%{http_code}"]
     if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
+        args += ["-H", f"Authorization: Bearer {api_key}"]
+    if payload is not None:
+        args += ["-H", "Content-Type: application/json",
+                 "-d", json.dumps(payload)]
+    if method:
+        args += ["-X", method]
+    args.append(url)
     last: Exception | None = None
     for attempt in range(4):
-        req = urllib.request.Request(url, data=data, headers=headers,
-                                     method=method or ("POST" if data else "GET"))
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                body = resp.read().decode()
-                return json.loads(body) if body else {}
-        except urllib.error.HTTPError as exc:
-            body = exc.read().decode(errors="replace")
-            if exc.code in (400, 403, 404, 409, 422):
-                raise RuntimeError(f"HTTP {exc.code} {url.split('?')[0]}: {body[:500]}") from exc
-            last = RuntimeError(f"HTTP {exc.code}: {body[:200]}")
-        except (urllib.error.URLError, ConnectionError, TimeoutError,
-                http.client.HTTPException, json.JSONDecodeError) as exc:
-            # Includes truncated bodies (IncompleteRead) on large Gamma
-            # pages. POSTs are idempotent by client_order_id; GETs safe.
+            proc = subprocess.run(args, capture_output=True, text=True,
+                                  timeout=timeout + 10)
+            body, _, code_text = proc.stdout.rpartition("\n")
+            code = int(code_text) if code_text.strip().isdigit() else 0
+            if 200 <= code < 300:
+                return json.loads(body) if body.strip() else {}
+            if code in (400, 403, 404, 409, 422):
+                raise RuntimeError(
+                    f"HTTP {code} {url.split('?')[0]}: {body[:500]}")
+            last = RuntimeError(f"HTTP {code}: {body[:200]} {proc.stderr[:200]}")
+        except (subprocess.TimeoutExpired, json.JSONDecodeError, OSError) as exc:
             last = exc
         time.sleep(2 * (attempt + 1))
     raise RuntimeError(f"request failed {url.split('?')[0]}: {last}")

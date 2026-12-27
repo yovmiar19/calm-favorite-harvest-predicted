@@ -41,7 +41,7 @@ so the whole design is built around small, diversified, boring gains.
 
 - `main.py` — sandbox entrypoint; copies `/bot/PREDICTED.json` to
   `/output/PREDICTED.json` (stdlib only, no network, no secrets).
-- `bot.py` — the live trading bot (stdlib only).
+- `bot.py` — the live trading bot (Python stdlib + system curl).
 - `tools/bind.py` — places the far-below-touch resting BTC-USD bind
   order and writes `PREDICTED.json` (handle, order, signed receipt).
 - `PREDICTED.json` — bind-by-receipt file for this entry's agent.
