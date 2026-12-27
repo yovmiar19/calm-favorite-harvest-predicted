@@ -207,7 +207,10 @@ def score_candidate(c: Candidate, now: float) -> float:
     # Only a fraction of the conditional gain is expected edge: the
     # rest is fair compensation for the chance the favourite fails.
     gain = 0.35 * (1.0 - c.ask) / c.ask * convergence_factor(days)
-    cost = 0.6 * c.spread / c.ask
+    # Spread plus taker fees: predicted.gg charges about
+    # 0.05 * p * (1-p) per contract, i.e. 0.05*(1-p) of notional,
+    # on entry and again on a pre-resolution exit.
+    cost = 0.6 * c.spread / c.ask + 1.5 * 0.05 * (1.0 - c.ask)
     jump_var = c.ask * (1.0 - c.ask)
     if bucket_of(c, now) == "resolving":
         jump_var *= 2.5  # full binary jump lands in one daily split
@@ -246,6 +249,7 @@ class Bot:
     # venue caps an opening order near the visible book, so a refused
     # size is retried smaller instead of repeating the same refusal.
     tranche_cap_usd: dict[str, float] = field(default_factory=dict)
+    pending_buy_usd: dict[str, float] = field(default_factory=dict)
 
     # -- state ---------------------------------------------------------
     def load_state(self) -> None:
@@ -386,15 +390,18 @@ class Bot:
             f"filled={order.get('filled_qty')} fees={order.get('fees')}")
         return order
 
-    def cancel_stale(self, now: float) -> None:
+    def open_orders(self) -> list[dict]:
         try:
-            page = http_json(API_BASE + "/v1/orders?status=accepted&limit=100", self.api_key)
+            page = http_json(API_BASE + "/v1/orders?status=open&limit=100",
+                             self.api_key)
+            return [o for o in page.get("items", [])
+                    if not str(o.get("client_order_id", "")).startswith("mf1:")]
         except RuntimeError as exc:
             log(f"open-order check failed: {exc}")
-            return
-        for order in page.get("items", []):
-            if str(order.get("client_order_id", "")).startswith("mf1:"):
-                continue  # the bind order rests for the whole race
+            return []
+
+    def cancel_stale(self, now: float, orders: list[dict]) -> None:
+        for order in orders:
             accepted_at = parse_end(order.get("accepted_at"))
             if accepted_at and now - accepted_at > 900:
                 try:
@@ -423,7 +430,21 @@ class Bot:
             self.refresh_universe(now)
         else:
             self.refresh_prices()
-        self.cancel_stale(now)
+        open_orders = self.open_orders()
+        self.cancel_stale(now, open_orders)
+        # Unfilled buy remainders are committed exposure: count them
+        # toward position targets so tranches cannot stack past target
+        # while a partial fill rests.
+        self.pending_buy_usd = {}
+        for order in open_orders:
+            if order.get("side") != "buy":
+                continue
+            remaining = float(order.get("qty") or 0) - float(order.get("filled_qty") or 0)
+            price = float(order.get("limit_price") or 0)
+            if remaining > 0 and price > 0:
+                sym = order["symbol"]
+                self.pending_buy_usd[sym] = (
+                    self.pending_buy_usd.get(sym, 0.0) + remaining * price)
 
         held_value = sum(float(p.get("market_value") or 0) for p in positions.values())
         log(f"equity={equity:.2f} cash={cash:.2f} held={held_value:.2f} "
@@ -477,6 +498,8 @@ class Bot:
 
         held_value = {s: float(p.get("market_value") or 0)
                       for s, p in positions.items()}
+        for symbol, pending in self.pending_buy_usd.items():
+            held_value[symbol] = held_value.get(symbol, 0.0) + pending
         exposure = sum(held_value.values())
         cluster_value: dict[str, float] = {}
         cluster_count: dict[str, int] = {}
