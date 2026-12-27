@@ -34,6 +34,7 @@ only. Secrets come from the environment and are never logged.
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import math
 import os
@@ -114,8 +115,11 @@ def http_json(url: str, api_key: str | None = None, payload: dict | None = None,
             if exc.code in (400, 403, 404, 409, 422):
                 raise RuntimeError(f"HTTP {exc.code} {url.split('?')[0]}: {body[:500]}") from exc
             last = RuntimeError(f"HTTP {exc.code}: {body[:200]}")
-        except (urllib.error.URLError, ConnectionError, TimeoutError) as exc:
-            last = exc  # POSTs are idempotent by client_order_id; GETs are safe
+        except (urllib.error.URLError, ConnectionError, TimeoutError,
+                http.client.HTTPException, json.JSONDecodeError) as exc:
+            # Includes truncated bodies (IncompleteRead) on large Gamma
+            # pages. POSTs are idempotent by client_order_id; GETs safe.
+            last = exc
         time.sleep(2 * (attempt + 1))
     raise RuntimeError(f"request failed {url.split('?')[0]}: {last}")
 
